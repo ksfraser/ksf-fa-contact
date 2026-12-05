@@ -22,7 +22,7 @@ declare(strict_types=1);
 // chicken-and-egg loop (vendor/ doesn't exist until composer runs).
 require_once __DIR__ . '/ComposerDependencies.php';
 
-\ksfraser\FrontAccounting\Contact\Utils\ComposerDependencies::ensure(__DIR__);
+\ksfraser\FrontAccounting\Common\Utils\ComposerDependencies::ensure(__DIR__);
 
 $autoload_path = dirname(__FILE__) . '/vendor/autoload.php';
 if (file_exists($autoload_path)) {
@@ -91,7 +91,7 @@ class hooks_ksf_FA_Contact extends hooks {
             return true;
         }
 
-        \ksfraser\FrontAccounting\Contact\Utils\ComposerDependencies::ensure(__DIR__);
+        \ksfraser\FrontAccounting\Common\Utils\ComposerDependencies::ensure(__DIR__);
 
         $this->update_databases($company, array(
             '0_ksf_contact_profiles.sql' => array('ksf_contact_profiles'),
@@ -101,7 +101,7 @@ class hooks_ksf_FA_Contact extends hooks {
     }
 
     private function ensure_composer_dependencies() {
-        \ksfraser\FrontAccounting\Contact\Utils\ComposerDependencies::ensure(__DIR__);
+        \ksfraser\FrontAccounting\Common\Utils\ComposerDependencies::ensure(__DIR__);
     }
 
     // ------------------------------------------------------------------
