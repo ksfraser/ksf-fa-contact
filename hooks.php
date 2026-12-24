@@ -13,6 +13,10 @@ declare(strict_types=1);
  * the contact-relation index in parentheses. Consuming modules may override
  * labels/fields via RELATED_TO_FIELDS or by injecting a custom resolver.
  *
+ * CSR Association: allows a CSR to associate a contact to additional
+ * customers/branches via the native add_crm_contact() function, with RBAC
+ * and ksf_FA_Logging integration.
+ *
  * @package KsfFA_ksf_FA_Contact
  * @version 1.0.0
  */
@@ -32,29 +36,39 @@ if (file_exists($autoload_path)) {
 require_once __DIR__ . '/includes/common.inc';
 require_once __DIR__ . '/includes/events.inc';
 
+// Native FA contact functions for CSR association feature
+require_once $path_to_root . '/includes/db/crm_contacts_db.inc';
+
 use Ksfraser\FrontAccounting\Contact\Service\ContactService;
 use ksfraser\RelatedTo\DTO\RelatedRecordDto;
+use ksfraser\FrontAccounting\Common\Traits\WorkflowHooksTrait;
 
 define('SS_ksf_FA_Contact', 152 << 8);
 
 if (!defined('SA_CONTACT_VIEW')) {
     define('SA_CONTACT_VIEW', SS_ksf_FA_Contact | 1);
     define('SA_CONTACT_MANAGE', SS_ksf_FA_Contact | 2);
+    define('SA_CONTACT_ADMIN', SS_ksf_FA_Contact | 3);
 }
 
 /**
  * Contact module hooks — owns the 'contact' type in RelatedTo, answers
  * RELATED_TO_FIELDS, CONTACT_RESOLVE and CONTACT_FIELDS.
  *
+ * Also provides CSR contact-to-customer/branch association via native
+ * add_crm_contact(), with RBAC and ksf_FA_Logging integration.
+ *
  * @package KsfFA_ksf_FA_Contact
  * @version 1.0.0
  * @BABOK Related: BR-CT-001
  */
 class hooks_ksf_FA_Contact extends hooks {
+    use WorkflowHooksTrait;
+
     /**
      * The hook names this module answers to.
      */
-    const RESPONDERS = array('RELATED_TO_FIELDS', 'CONTACT_RESOLVE', 'CONTACT_FIELDS', 'crm_register_tabs');
+    const RESPONDERS = array('RELATED_TO_FIELDS', 'CONTACT_RESOLVE', 'CONTACT_FIELDS', 'crm_register_tabs', 'authorize', 'associate_contact', 'contact_before_save', 'contact_after_save', 'contact_before_delete', 'contact_after_delete');
 
     var $module_name = 'ksf_FA_Contact';
     var $version = '1.0.0';
@@ -79,6 +93,7 @@ class hooks_ksf_FA_Contact extends hooks {
         $security_sections[SS_ksf_FA_Contact] = _("Contact Management");
         $security_areas['SA_CONTACT_VIEW'] = array(SA_CONTACT_VIEW, _("View contacts"));
         $security_areas['SA_CONTACT_MANAGE'] = array(SA_CONTACT_MANAGE, _("Manage contacts"));
+        $security_areas['SA_CONTACT_ADMIN'] = array(SA_CONTACT_ADMIN, _("Administer contact associations"));
 
         return array($security_areas, $security_sections);
     }
@@ -96,6 +111,8 @@ class hooks_ksf_FA_Contact extends hooks {
         $this->update_databases($company, array(
             '0_ksf_contact_profiles.sql' => array('ksf_contact_profiles'),
         ), false);
+
+        $this->registerWorkflowType('contact', 'ksf_fa_contact');
 
         return true;
     }
@@ -116,6 +133,7 @@ class hooks_ksf_FA_Contact extends hooks {
             'SS_ksf_FA_Contact' => SS_ksf_FA_Contact,
             'SA_CONTACT_VIEW' => SA_CONTACT_VIEW,
             'SA_CONTACT_MANAGE' => SA_CONTACT_MANAGE,
+            'SA_CONTACT_ADMIN' => SA_CONTACT_ADMIN,
         );
         return true;
     }
@@ -187,6 +205,129 @@ class hooks_ksf_FA_Contact extends hooks {
     }
 
     // ------------------------------------------------------------------
+    // RBAC authorize responder
+    // ------------------------------------------------------------------
+
+    /**
+     * RBAC authorize responder — called via hook_invoke_first('authorize', $data)
+     * by ksf_FA_RBAC or by consuming modules directly.
+     *
+     * @param array &$data {
+     *     @var int    $user_id       FA user ID
+     *     @var string $action        'view' | 'edit' | 'delete' | 'create' | 'associate'
+     *     @var string $module        Module name (e.g. 'contact')
+     *     @var string $resource_type Resource type (e.g. 'contact')
+     *     @var int    $resource_id   Optional record ID
+     * }
+     * @return bool|null True=allowed, False=denied, Null=no opinion
+     */
+    public function authorize(&$data, $opts = null) {
+        if (!isset($data['module']) || $data['module'] !== 'contact') {
+            return null;
+        }
+        if (!isset($data['action'])) {
+            return null;
+        }
+
+        $userId = isset($data['user_id']) ? (int) $data['user_id'] : 0;
+        $action = (string) $data['action'];
+        $resId  = isset($data['resource_id']) ? (int) $data['resource_id'] : null;
+
+        if ($userId <= 0) {
+            return null;
+        }
+
+        $this->logRbacCheck($userId, $action, 'contact', $resId);
+
+        // Create: require MANAGE access
+        if ($action === 'create') {
+            return $this->userHasArea('SA_CONTACT_MANAGE');
+        }
+
+        // Associate contact to customer/branch: CSR can associate, manager can delete
+        if ($action === 'associate') {
+            return $this->userHasArea('SA_CONTACT_MANAGE');
+        }
+
+        // For view/edit/delete on a specific record
+        if ($resId !== null) {
+            return $this->checkRecordAccess($userId, $action, $resId);
+        }
+
+        // List access: require VIEW access
+        if ($action === 'view' || $action === 'list') {
+            return $this->userHasArea('SA_CONTACT_VIEW');
+        }
+
+        // Edit access: require MANAGE
+        if ($action === 'edit') {
+            return $this->userHasArea('SA_CONTACT_MANAGE');
+        }
+
+        // Delete: admin only
+        if ($action === 'delete') {
+            return $this->userHasArea('SA_CONTACT_ADMIN');
+        }
+
+        return null;
+    }
+
+    /**
+     * Check record-level access for contact records.
+     */
+    private function checkRecordAccess(int $userId, string $action, int $recordId) {
+        global $db;
+
+        if (!$db) {
+            return null;
+        }
+
+        // Delete is always admin-only
+        if ($action === 'delete') {
+            return $this->userHasArea('SA_CONTACT_ADMIN');
+        }
+
+        // View/edit: require appropriate area
+        if ($action === 'view') {
+            return $this->userHasArea('SA_CONTACT_VIEW');
+        }
+        if ($action === 'edit') {
+            return $this->userHasArea('SA_CONTACT_MANAGE');
+        }
+
+        return null;
+    }
+
+    /**
+     * Check if user has a given security area.
+     */
+    private function userHasArea(string $area): bool {
+        return function_exists('can_access') && can_access($area);
+    }
+
+    /**
+     * Log an RBAC check via ksf_FA_Logging.
+     */
+    private function logRbacCheck(int $userId, string $action, string $module, ?int $recordId) {
+        $payload = array(
+            'module'   => $this->module_name,
+            'level'    => 'info',
+            'message'  => 'RBAC check: ' . $action . ' on ' . $module . ' for user ' . $userId,
+            'context'  => array(
+                'action'      => $action,
+                'module'      => $module,
+                'record_id'   => $recordId,
+                'user_id'     => $userId,
+            ),
+            'user_id'  => $userId,
+        );
+
+        if (function_exists('hook_invoke_all')) {
+            hook_invoke_all('ksf_log', $payload);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Hook responders
     // ------------------------------------------------------------------
 
@@ -194,17 +335,12 @@ class hooks_ksf_FA_Contact extends hooks {
      * RELATED_TO_FIELDS — the owning module answers with the display fields
      * it wants shown for the 'contact' type.
      *
-     * $data carries ['module' => <consumer>, 'type' => 'contact',
-     * 'fields' => &[]] by reference. Contact answers with:
-     *   ['displayName' => 'Contact', 'firstName' => 'First Name',
-     *    'lastName' => 'Last Name', 'contactIndex' => 'Index']
-     *
      * @param array $data Modified by reference
      * @param array|null $opts
- * @return null
- * @since 1.0.0
- * @BABOK Related: BR-CT-001
- */
+     * @return null
+     * @since 1.0.0
+     * @BABOK Related: BR-CT-001
+     */
     public function RELATED_TO_FIELDS(&$data, $opts = null) {
         if (!isset($data['module']) || !is_string($data['module'])) {
             $data['error'] = 'RELATED_TO_FIELDS requires data[module]';
@@ -215,8 +351,6 @@ class hooks_ksf_FA_Contact extends hooks {
             return null;
         }
         if ($data['type'] !== 'contact') {
-            // Contact only owns the 'contact' type; other modules answer for
-            // their own types. Leave fields untouched.
             return null;
         }
         if (!isset($data['fields']) || !is_array($data['fields'])) {
@@ -233,18 +367,14 @@ class hooks_ksf_FA_Contact extends hooks {
 
     /**
      * CONTACT_RESOLVE — resolve one contact by person id, returning a
-     * ContactResolvedDto. This is the default contact resolution that
-     * consuming modules can override by registering their own listener.
-     *
-     * $data carries ['person_id' => int, 'dto' => RelatedRecordDto,
-     * 'result' => &ContactResolvedDto|null] by reference.
+     * ContactResolvedDto.
      *
      * @param array $data Modified by reference
      * @param array|null $opts
- * @return null
- * @since 1.0.0
- * @BABOK Related: BR-CT-001
- */
+     * @return null
+     * @since 1.0.0
+     * @BABOK Related: BR-CT-001
+     */
     public function CONTACT_RESOLVE(&$data, $opts = null) {
         if (!isset($data['person_id']) || !is_numeric($data['person_id'])) {
             $data['error'] = 'CONTACT_RESOLVE requires data[person_id]';
@@ -258,9 +388,6 @@ class hooks_ksf_FA_Contact extends hooks {
         $personId = (int) $data['person_id'];
         $dto = $data['dto'];
 
-        // Give any registered CONTACT_RESOLVE listener first refusal. A
-        // consuming module can inject its own resolver via hook_invoke_all;
-        // only fall back to ContactService when no handler answered.
         hook_invoke_all('CONTACT_RESOLVE', $data);
         if (isset($data['result'])) {
             if ($data['result'] instanceof \ksfraser\RelatedTo\DTO\ContactResolvedDto) {
@@ -279,8 +406,6 @@ class hooks_ksf_FA_Contact extends hooks {
             }
         }
 
-        // Resolve through ContactService (which uses ContactResolver internally,
-        // providing a consistent service-layer pattern with other modules).
         $service = new ContactService();
         $result = $service->resolveById($personId, $dto);
         $data['result'] = $result;
@@ -288,15 +413,14 @@ class hooks_ksf_FA_Contact extends hooks {
     }
 
     /**
-     * CONTACT_FIELDS — return the field map for the contact type, used by
-     * consumers to build Resolved DTOs.
+     * CONTACT_FIELDS — return the field map for the contact type.
      *
      * @param array $data Modified by reference
      * @param array|null $opts
- * @return null
- * @since 1.0.0
- * @BABOK Related: BR-CT-001
- */
+     * @return null
+     * @since 1.0.0
+     * @BABOK Related: BR-CT-001
+     */
     public function CONTACT_FIELDS(&$data, $opts = null) {
         $data['fields'] = array(
             'displayName' => _('Contact'),
@@ -305,6 +429,169 @@ class hooks_ksf_FA_Contact extends hooks {
             'contactIndex'=> _('Index'),
         );
         return null;
+    }
+
+    // ------------------------------------------------------------------
+    // CSR Association: associate contact to additional customers/branches
+    // ------------------------------------------------------------------
+
+    /**
+     * associate_contact — associate a contact to an additional customer/branch.
+     * Uses native FA add_crm_contact() function. CSR can associate; manager
+     * can delete associations.
+     *
+     * @param array &$data {
+     *     @var int    $person_id   Person id (crm_persons.id)
+     *     @var string $type        Contact type (e.g. 'customer')
+     *     @var string $action      Contact action (e.g. 'counter', 'phone')
+     *     @var int    $entity_id   Entity id (debtor_no or branch id)
+     *     @var int    $user_id     FA user id performing the association
+     * }
+     * @return null
+     */
+    public function associate_contact(&$data, $opts = null) {
+        if (!isset($data['person_id']) || !is_numeric($data['person_id'])) {
+            $data['error'] = 'associate_contact requires data[person_id]';
+            return null;
+        }
+        if (!isset($data['type']) || !is_string($data['type'])) {
+            $data['error'] = 'associate_contact requires data[type]';
+            return null;
+        }
+        if (!isset($data['action']) || !is_string($data['action'])) {
+            $data['error'] = 'associate_contact requires data[action]';
+            return null;
+        }
+        if (!isset($data['entity_id'])) {
+            $data['error'] = 'associate_contact requires data[entity_id]';
+            return null;
+        }
+        $userId = isset($data['user_id']) ? (int) $data['user_id'] : 0;
+        if ($userId <= 0) {
+            $data['error'] = 'associate_contact requires data[user_id]';
+            return null;
+        }
+
+        // RBAC: CSR can associate (MANAGE area)
+        if (!$this->userHasArea('SA_CONTACT_MANAGE')) {
+            $data['error'] = 'Insufficient permissions to associate contact';
+            $this->logAssociation($data['person_id'], $data['entity_id'], 'denied', $userId);
+            return null;
+        }
+
+        $personId = (int) $data['person_id'];
+        $type = (string) $data['type'];
+        $action = (string) $data['action'];
+        $entityId = (int) $data['entity_id'];
+
+        // Fire pre-save workflow hook
+        $payload = $data;
+        $this->fireWorkflowHook('contact', 'before_save', $payload);
+
+        // Use native FA function to create the contact relation
+        $result = add_crm_contact($type, $action, $entityId, $personId);
+
+        if ($result === false) {
+            $data['error'] = 'Failed to associate contact with entity';
+            $this->logAssociation($personId, $entityId, 'failed', $userId);
+            return null;
+        }
+
+        // Fire post-save workflow hook
+        $resultData = array(
+            'person_id' => $personId,
+            'entity_id' => $entityId,
+            'type' => $type,
+            'action' => $action,
+            'contact_id' => $result,
+        );
+        $this->fireWorkflowHook('contact', 'after_save', $resultData);
+
+        // Log the association
+        $this->logAssociation($personId, $entityId, 'associated', $userId);
+
+        $data['contact_id'] = $result;
+        $data['associated'] = true;
+
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Pre/post handler hooks
+    // ------------------------------------------------------------------
+
+    public function contact_before_save(&$data, $opts = null) {
+        if (!isset($data['module']) || $data['module'] !== 'contact') {
+            return null;
+        }
+        $payload = $data;
+        $this->fireWorkflowHook('contact', 'before_save', $payload);
+        $this->logContactAction('contact_before_save', $data);
+        return null;
+    }
+
+    public function contact_after_save(&$data, $opts = null) {
+        if (!isset($data['module']) || $data['module'] !== 'contact') {
+            return null;
+        }
+        $payload = $data;
+        $this->fireWorkflowHook('contact', 'after_save', $payload);
+        $this->logContactAction('contact_after_save', $data);
+        return null;
+    }
+
+    public function contact_before_delete(&$data, $opts = null) {
+        if (!isset($data['module']) || $data['module'] !== 'contact') {
+            return null;
+        }
+        $this->fireWorkflowHook('contact', 'before_delete', $data);
+        $this->logContactAction('contact_before_delete', $data);
+        return null;
+    }
+
+    public function contact_after_delete(&$data, $opts = null) {
+        if (!isset($data['module']) || $data['module'] !== 'contact') {
+            return null;
+        }
+        $this->fireWorkflowHook('contact', 'after_delete', $data);
+        $this->logContactAction('contact_after_delete', $data);
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Logging helpers
+    // ------------------------------------------------------------------
+
+    private function logContactAction(string $action, array $data) {
+        $payload = array(
+            'module'   => $this->module_name,
+            'level'    => 'info',
+            'message'  => 'Contact action: ' . $action,
+            'context'  => $data,
+            'user_id'  => isset($data['user_id']) ? (int) $data['user_id'] : 0,
+        );
+
+        if (function_exists('hook_invoke_all')) {
+            hook_invoke_all('ksf_log', $payload);
+        }
+    }
+
+    private function logAssociation(int $personId, int $entityId, string $operation, int $userId) {
+        $payload = array(
+            'module'   => $this->module_name,
+            'level'    => 'info',
+            'message'  => 'Contact association ' . $operation . ': person_id=' . $personId . ' entity_id=' . $entityId,
+            'context'  => array(
+                'person_id'   => $personId,
+                'entity_id'   => $entityId,
+                'operation'   => $operation,
+            ),
+            'user_id'  => $userId,
+        );
+
+        if (function_exists('hook_invoke_all')) {
+            hook_invoke_all('ksf_log', $payload);
+        }
     }
 
     /**
