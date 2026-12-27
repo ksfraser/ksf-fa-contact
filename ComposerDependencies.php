@@ -60,12 +60,13 @@ if (!defined($ksfModuleComposerDepsSentinel) && !$ksfModuleComposerDepsWasDeclar
 
             if ($returnCode !== 0) {
                 if (function_exists('hook_invoke_all')) {
-                    hook_invoke_all('ksf_log', [
+                    $payload = [
                         'module' => 'ksf_FA_Contact',
                         'level' => 'error',
                         'message' => 'composer install failed',
                         'context' => ['output' => implode("\n", $output)],
-                    ]);
+                    ];
+                    hook_invoke_all('ksf_log', $payload);
                 }
             }
 
