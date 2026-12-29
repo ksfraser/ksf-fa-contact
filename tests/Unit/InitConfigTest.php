@@ -14,7 +14,7 @@ use PHPUnit\Framework\TestCase;
  */
 class InitConfigTest extends TestCase
 {
-    private const MODULE_ROOT = __DIR__ . '/../../..';
+    private const MODULE_ROOT = __DIR__ . '/../../';
     private const CONFIG_FILE = '_init/config';
 
     public function testInitConfigExists(): void
