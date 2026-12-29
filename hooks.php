@@ -36,8 +36,10 @@ if (file_exists($autoload_path)) {
 require_once __DIR__ . '/includes/common.inc';
 require_once __DIR__ . '/includes/events.inc';
 
-// Native FA contact functions for CSR association feature
-require_once $path_to_root . '/includes/db/crm_contacts_db.inc';
+// Native FA contact functions for CSR association feature (only inside FA runtime)
+if (!empty($path_to_root) && is_file($path_to_root . '/includes/db/crm_contacts_db.inc')) {
+    require_once $path_to_root . '/includes/db/crm_contacts_db.inc';
+}
 
 use Ksfraser\FrontAccounting\Contact\Service\ContactService;
 use ksfraser\RelatedTo\DTO\RelatedRecordDto;
